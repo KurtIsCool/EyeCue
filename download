@@ -1,0 +1,69 @@
+import sys
+import tempfile
+from pathlib import Path
+sys.path.insert(0, '/mnt/data/EyeCue')
+from PIL import Image, ImageDraw
+import app as eyecue
+
+work = Path(tempfile.mkdtemp(prefix='eyecue_gui_test_'))
+# Transparent user-style placeholder layers; EyeCue only composes these images.
+pupil = work/'left_pupil.png'; highlight = work/'highlight.png'; tear = work/'tear.png'; brow = work/'left_brow.png'
+for path, color in [(pupil,(255,255,255,255)), (highlight,(255,255,0,255)), (tear,(0,160,255,255)), (brow,(80,40,10,255))]:
+    im = Image.new('RGBA',(24,24),(0,0,0,0)); d=ImageDraw.Draw(im); d.ellipse((3,3,20,20), fill=color); im.save(path)
+
+ui = eyecue.EyeCueApp()
+ui.withdraw()
+ui.project = eyecue.Project('GUI test', 160, 90, 24)
+ui.project.duration_frames = 80
+ui.project.eye_config['left']['mask'] = [20, 20, 50, 30]
+ui.project.eye_config['right']['mask'] = [90, 20, 50, 30]
+ui.project.assets = {
+    'lp': eyecue.Asset('lp','Left pupil',str(pupil),x=30,y=25,z=2),
+    'rp': eyecue.Asset('rp','Right pupil',str(pupil),x=100,y=25,z=2),
+    'hi': eyecue.Asset('hi','Eye highlights',str(highlight),x=60,y=20,z=3),
+    'te': eyecue.Asset('te','Tears',str(tear),x=75,y=50,z=4),
+    'br': eyecue.Asset('br','Left eyebrow',str(brow),x=30,y=8,z=5),
+}
+ui.cache.clear(); ui.refresh_all(); ui.update_idletasks()
+
+# Current-playhead toggle must take precedence over stale start text.
+received = []
+d = eyecue.TimingDialog(ui, 'Timing test', ui.project, 36, 'Gaze', 'Look Left', {}, received.append)
+d.vars['start'].set('0.000'); d.vars['start_at_playhead'].set(True); d._submit(); ui.update_idletasks()
+assert received and abs(received[0]['start'] - 1.5) < 1e-8, received
+
+# Action generation writes editable keys.
+config = {'start': 0.5, 'transition_in': 0.1, 'hold': 0.2, 'transition_out': 0.1,
+          'intensity': 1.0, 'repeat': 1, 'ease_in':'Ease In/Out','ease_out':'Ease In/Out',
+          'eyes':'both','blend':'Add as new animation layer','return':True,'loop':False}
+ui.commit_action('Gaze','Look Left',config)
+assert ui.project.tracks['Left pupil X'] and ui.project.tracks['Right pupil X']
+ui.commit_action('Blink','Blink',dict(config, **{'start': 1.2, 'return': False}))
+assert ui.project.tracks['Blink']
+ui.commit_action('Expression','Crying',dict(config, **{'start': 2.0, 'return': False}))
+# Global tear layer should become visible at the cry hold frame.
+frame = ui.project.seconds_to_frame(2.0 + 0.1)
+assert ui.project.evaluate('Tears', frame) > 0.5
+rendered = ui.renderer.render(frame)
+assert rendered.mode == 'RGBA' and rendered.getbbox() is not None
+
+# Collision-safe move and multi-key clipboard paste.
+left_track = 'Left pupil X'
+keys = ui.project.sorted_keys(left_track)
+source = keys[0]
+ui.timeline.selected_keys = {(left_track, source.key_id)}
+ui.selected_key = (left_track, source.key_id)
+ui.copy_selected_keys()
+ui.set_playhead(65)
+ui.paste_keyframes()
+assert any(key.frame == 65 for key in ui.project.tracks[left_track])
+copy_key = next(key for key in ui.project.tracks[left_track] if key.frame == 65)
+ui.project.move_keyframe(left_track, copy_key.key_id, 70)
+assert len([key for key in ui.project.tracks[left_track] if key.frame == 70]) == 1
+
+# Project round trip preserves action recipe.
+assert ui.project.last_action_recipe['action_name'] == 'Crying'
+restored = eyecue.Project.from_dict(ui.project.to_dict())
+assert restored.last_action_recipe['action_name'] == 'Crying'
+ui.destroy()
+print('EyeCue GUI integration test passed')
